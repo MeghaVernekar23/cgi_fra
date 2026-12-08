@@ -45,11 +45,11 @@ from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 import requests
-from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import sync_playwright
 
 load_dotenv()
 
-CUTOFF_DATE = date(2026, 10, 15)
+CUTOFF_DATE = date(2027, 2, 28)
 
 # Don't hit the sites during this local window — likely the platform's own
 # maintenance window, so it's especially flaky/likely to be down then.
@@ -102,7 +102,6 @@ SITES = [
         state_value="North Rhine-Westphalia",  # matches the site's spelling exactly
         telegram_bot=os.environ.get("TELEGRAM_BOT"),
         telegram_chat_ids=_parse_chat_ids(os.environ.get("TELEGRAM_CHAT_ID")),
-        stop_checking_after=date(2026, 9, 17),
     ),
     Site(
         name="Embassy Berlin",
@@ -115,7 +114,7 @@ SITES = [
         telegram_bot=os.environ.get("TELEGRAM_BERLIN_BOT"),
         telegram_chat_ids=_parse_chat_ids(os.environ.get("TELEGRAM_BERLIN_BOT_USERS")),
         stop_checking_after=date(2026, 9, 5),
-        enabled=False,  # disabled for now — re-enable by flipping this back to True
+        enabled=False,
     ),
 ]
 
@@ -123,13 +122,13 @@ SITES = [
 # --- mPortal (passportindia.gov.in) Surrender Certificate status tracker ---
 # Separate from the appointment-booking sites above: this logs into the
 # user's own mPortal account and checks "Track Application Status" for
-# each Surrender Certificate application, alerting only when a status
-# actually changes. Runs on its own MPORTAL_POLL_SECONDS cadence
-# (default 30 min), independent of the 3-min appointment poll loop.
+# each Surrender Certificate application. Disabled while only Frankfurt
+# appointment availability is being monitored.
 MPORTAL_URL = os.environ.get("MPORTAL_WEBSITE", "https://mportal.passportindia.gov.in/gpsp/AuthNavigation/Login")
 MPORTAL_USERID = os.environ.get("MPORTAL_USERID")
 MPORTAL_PASSWORD = os.environ.get("MPORTAL_PASSWORD")
 MPORTAL_HOME_URL = "https://mportal.passportindia.gov.in/gpsp/MainNavigation/Home"
+MPORTAL_ENABLED = False
 
 # Application Reference Numbers to track, with the last known status.
 # Statuses are seeded with what was already confirmed manually — the
@@ -253,16 +252,14 @@ def fill_booking_form(page, site: Site):
 
     # --- Page 3: appointment type, service category, service ---
 
-    # 1. Radio "Individual" (name=apt_group, value=1) — present on some
-    #    sites (e.g. CGI Frankfurt), commented out / absent on others
-    #    (e.g. Embassy Berlin, which skips straight to category). Only
-    #    interact with it if it's actually rendered.
-    individual_radio = page.locator("input[name='apt_group'][value='1']")
-    try:
-        individual_radio.wait_for(state="visible", timeout=3_000)
-        individual_radio.click()
-    except PlaywrightTimeoutError:
-        pass  # this site doesn't have the step — nothing to select
+    # 1. Select a family appointment for three family members.
+    family_radio = page.locator("input[name='apt_group'][value='2']")
+    family_radio.wait_for(state="visible", timeout=PAGE_TIMEOUT_MS)
+    family_radio.click()
+    family_members = page.locator("#family_members")
+    family_members.wait_for(state="visible", timeout=PAGE_TIMEOUT_MS)
+    family_members.select_option(value="3")
+    family_members.dispatch_event("change")
 
     # 2. Service Category -> OCI Services (value=1)
     category_select = page.locator("#category")
@@ -273,8 +270,8 @@ def fill_booking_form(page, site: Site):
 
     # 3. Wait for the AJAX-populated "Select Service" dropdown to appear
     #    (the #service element itself doesn't exist until the AJAX
-    #    response injects it), then wait for it to have real options,
-    #    then choose Fresh OCI.
+    #    response injects it), then choose the Surrender Certificate
+    #    service from the populated options.
     service_select = page.locator("#service")
     service_select.wait_for(state="attached", timeout=PAGE_TIMEOUT_MS)
     page.wait_for_function(
@@ -284,9 +281,9 @@ def fill_booking_form(page, site: Site):
     )
 
     options = service_select.locator("option").all_text_contents()
-    matched = next((o for o in options if "fresh oci" in o.strip().lower()), None)
+    matched = next((o for o in options if "surrender" in o.strip().lower()), None)
     if not matched:
-        raise RuntimeError(f"'Fresh OCI' not found in service options: {options}")
+        raise RuntimeError(f"Surrender Certificate service not found in OCI service options: {options}")
     service_select.select_option(label=matched)
     service_select.dispatch_event("change")
 
@@ -443,39 +440,33 @@ def run_check_for_site(site: Site) -> None:
     qualifying = [d for d in available_dates if d <= CUTOFF_DATE]
     already_alerted = ALERTED_DATES.setdefault(site.name, set())
 
-    if len(qualifying) >= 2:
-        # Multiple real openings within the cutoff — list all of them,
-        # full urgency framing.
-        new_dates = [d for d in qualifying if d not in already_alerted]
-        if not new_dates:
+    new_dates = [d for d in qualifying if d not in already_alerted]
+    if not new_dates:
+        if qualifying:
             print(f"[{stamp}] [{site.name}] {len(qualifying)} qualifying date(s), "
                   f"all already alerted — no repeat sent.")
-            return
-
-        date_lines = "\n".join(f"📅 <b>{_escape_html(d.strftime('%d %B %Y'))}</b>" for d in new_dates)
-        telegram_msg = (
-            f"🎉 <b>APPOINTMENT{'S' if len(new_dates) > 1 else ''} AVAILABLE!</b> 🎉\n\n"
-            f"📍 <b>{_escape_html(site.name)}</b>\n"
-            f"{date_lines}\n"
-            f"⏰ On or before cutoff ({_escape_html(CUTOFF_DATE.strftime('%d %B %Y'))})\n\n"
-            f"👉 <a href=\"{site.url}\">Book now</a> — slots fill fast!"
-        )
-        email_dates = ", ".join(d.strftime("%d %B %Y") for d in new_dates)
-        email_subject = f"{site.name} OCI appointment(s) available — {email_dates}"
-        email_msg = (
-            f"{site.name} OCI appointment(s) available: "
-            f"{email_dates} (on/before {CUTOFF_DATE.strftime('%d %B %Y')})\n"
-            f"Book now: {site.url}"
-        )
-        mark_as_alerted = new_dates
-    else:
-        # 0 or 1 dates within cutoff — not enough to page an alert.
-        # Informational-earliest-date pings were tried and disabled
-        # (too noisy for dates far past cutoff) — log only, no send.
-        earliest = available_dates[0]
-        print(f"[{stamp}] [{site.name}] Only {len(qualifying)} qualifying date(s) within cutoff "
-              f"(earliest overall: {earliest.strftime('%d %B %Y')}) — no alert sent.")
+        else:
+            earliest = available_dates[0]
+            print(f"[{stamp}] [{site.name}] No dates on or before cutoff "
+                  f"(earliest overall: {earliest.strftime('%d %B %Y')}) — no alert sent.")
         return
+
+    date_lines = "\n".join(f"📅 <b>{_escape_html(d.strftime('%d %B %Y'))}</b>" for d in new_dates)
+    telegram_msg = (
+        f"🎉 <b>APPOINTMENT{'S' if len(new_dates) > 1 else ''} AVAILABLE!</b> 🎉\n\n"
+        f"📍 <b>{_escape_html(site.name)}</b>\n"
+        f"{date_lines}\n"
+        f"⏰ On or before cutoff ({_escape_html(CUTOFF_DATE.strftime('%d %B %Y'))})\n\n"
+        f"👉 <a href=\"{site.url}\">Book now</a> — slots fill fast!"
+    )
+    email_dates = ", ".join(d.strftime("%d %B %Y") for d in new_dates)
+    email_subject = f"{site.name} Surrender Certificate appointment(s) available — {email_dates}"
+    email_msg = (
+        f"{site.name} Surrender Certificate appointment(s) available: "
+        f"{email_dates} (on/before {CUTOFF_DATE.strftime('%d %B %Y')})\n"
+        f"Book now: {site.url}"
+    )
+    mark_as_alerted = new_dates
 
     telegram_ok = send_telegram_message(site, telegram_msg, html=True)
     print(f"[{stamp}] [{site.name}] Telegram alert {'sent' if telegram_ok else 'FAILED'}.")
@@ -755,6 +746,9 @@ def maybe_run_mportal_check(last_mportal_check: float) -> float:
     since the last one, unless we're inside the 19:00-04:00 CEST mPortal
     blackout window (paused, no check/alert during that time). Returns
     the (possibly updated) last-run timestamp (time.monotonic())."""
+    if not MPORTAL_ENABLED:
+        return last_mportal_check
+
     now = time.monotonic()
     if now - last_mportal_check < MPORTAL_POLL_SECONDS:
         return last_mportal_check
@@ -781,10 +775,8 @@ def main() -> None:
     so you know the watcher is still running, independent of whether an
     appointment was found.
 
-    Separately, checks mPortal Surrender Certificate application status
-    every MPORTAL_POLL_SECONDS (default 30 min) — a different, slower
-    cadence than the appointment sites, since status rarely changes and
-    logging in is heavier than a simple page check.
+    The separate mPortal application-status checker is disabled unless
+    MPORTAL_ENABLED is explicitly changed.
     """
     poll_seconds = int(os.environ.get("POLL_SECONDS", "300"))
 
@@ -794,12 +786,13 @@ def main() -> None:
             print(f"In blackout window ({BLACKOUT_START_HOUR}-{BLACKOUT_END_HOUR} CEST) — skipping this run.")
         else:
             run_check()
-        run_mportal_check()
+        if MPORTAL_ENABLED:
+            run_mportal_check()
         return
 
+    mportal_status = f", mPortal status every {MPORTAL_POLL_SECONDS}s" if MPORTAL_ENABLED else ""
     print(f"Starting watcher loop: checking every {poll_seconds}s, "
-          f"heartbeat every {HEARTBEAT_SECONDS}s, "
-          f"mPortal status every {MPORTAL_POLL_SECONDS}s. Ctrl+C to stop.")
+          f"heartbeat every {HEARTBEAT_SECONDS}s{mportal_status}. Ctrl+C to stop.")
     last_heartbeat = 0.0  # forces an immediate heartbeat on first loop
     last_mportal_check = 0.0  # forces an immediate mPortal check on first loop
     while True:
