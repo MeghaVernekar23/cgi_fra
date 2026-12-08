@@ -196,11 +196,16 @@ def send_telegram_message(site: Site, text: str, html: bool = False) -> bool:
     all_ok = True
     for chat_id in site.telegram_chat_ids:
         payload["chat_id"] = chat_id
-        resp = requests.post(
-            f"https://api.telegram.org/bot{site.telegram_bot}/sendMessage",
-            json=payload,
-            timeout=15,
-        )
+        try:
+            resp = requests.post(
+                f"https://api.telegram.org/bot{site.telegram_bot}/sendMessage",
+                json=payload,
+                timeout=15,
+            )
+        except requests.RequestException as e:
+            print(f"[{site.name}] Telegram send to {chat_id} failed: {type(e).__name__}.")
+            all_ok = False
+            continue
         if not resp.ok:
             print(f"[{site.name}] Telegram send to {chat_id} failed: {resp.status_code} {resp.text}")
             all_ok = False
@@ -720,25 +725,45 @@ def _format_heartbeat(site: Site, stamp: str) -> str:
     return "\n".join(lines)
 
 
+HEARTBEAT_SENT_SITES: set[str] = set()
+
+
 def maybe_send_heartbeat(last_heartbeat: float) -> float:
     """Send a Telegram 'still alive' ping (per site) if HEARTBEAT_SECONDS
     have elapsed since the last one. Lists every check recorded for that
-    site since the previous heartbeat (HTML-formatted), then clears the
-    history for the next period. Returns the (possibly updated) last-sent
-    timestamp (time.monotonic())."""
+    site since the previous heartbeat (HTML-formatted). Failed deliveries
+    are retried on the next loop without clearing their check history.
+    Returns the (possibly updated) last-sent timestamp (time.monotonic())."""
     now = time.monotonic()
     if now - last_heartbeat < HEARTBEAT_SECONDS:
         return last_heartbeat
 
     stamp = datetime.now(CET_ZONE).isoformat(timespec="seconds")
     today = datetime.now(CET_ZONE).date()
-    for site in SITES:
-        if not site.enabled:
-            continue  # manually disabled
-        if site.stop_checking_after and today > site.stop_checking_after:
-            continue  # site has stopped running — no point heartbeating it
-        send_telegram_message(site, _format_heartbeat(site, stamp), html=True)
-        CHECK_HISTORY[site.name] = []  # reset for the next period
+    active_sites = [
+        site for site in SITES
+        if site.enabled and not (site.stop_checking_after and today > site.stop_checking_after)
+    ]
+    active_names = {site.name for site in active_sites}
+    HEARTBEAT_SENT_SITES.intersection_update(active_names)
+    if not active_sites:
+        return now
+
+    failed_sites = []
+    for site in active_sites:
+        if site.name in HEARTBEAT_SENT_SITES:
+            continue
+        if send_telegram_message(site, _format_heartbeat(site, stamp), html=True):
+            HEARTBEAT_SENT_SITES.add(site.name)
+            CHECK_HISTORY[site.name] = []
+        else:
+            failed_sites.append(site.name)
+
+    if failed_sites:
+        print(f"[{stamp}] Heartbeat delivery failed for {', '.join(failed_sites)}; will retry.")
+        return last_heartbeat
+
+    HEARTBEAT_SENT_SITES.clear()
     print(f"[{stamp}] Heartbeat sent.")
     return now
 
