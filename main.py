@@ -30,7 +30,7 @@ logged and skipped, and the next POLL_SECONDS tick (default 5 min) picks
 it back up naturally. Set RETRY_ATTEMPTS higher to retry in-cycle first,
 waiting RETRY_DELAY_SECONDS (default 60s) between tries.
 
-Sends a Telegram heartbeat every HEARTBEAT_SECONDS (default 3600s / 1hr)
+Sends a Telegram heartbeat every HEARTBEAT_SECONDS (default 1800s / 30min)
 so you know it's still alive and checking.
 """
 
@@ -182,6 +182,31 @@ def send_email(subject: str, body: str) -> bool:
         return False
 
 
+TELEGRAM_CHUNK_CHAR_LIMIT = 3500
+
+
+def _chunk_telegram_message(text: str) -> list[str]:
+    """Split a Telegram message at line boundaries below Telegram's limit."""
+    chunks: list[str] = []
+    current_lines: list[str] = []
+    current_length = 0
+    for line in text.splitlines():
+        if len(line) > TELEGRAM_CHUNK_CHAR_LIMIT:
+            print("Telegram message contains a line too long to split safely.")
+            return []
+        added_length = len(line) + (1 if current_lines else 0)
+        if current_lines and current_length + added_length > TELEGRAM_CHUNK_CHAR_LIMIT:
+            chunks.append("\n".join(current_lines))
+            current_lines = []
+            current_length = 0
+            added_length = len(line)
+        current_lines.append(line)
+        current_length += added_length
+    if current_lines:
+        chunks.append("\n".join(current_lines))
+    return chunks or [text]
+
+
 def send_telegram_message(site: Site, text: str, html: bool = False) -> bool:
     """Returns True only if the message was sent to every configured
     chat id for this site (partial failure counts as failure, so a
@@ -190,25 +215,30 @@ def send_telegram_message(site: Site, text: str, html: bool = False) -> bool:
     if not site.telegram_bot or not site.telegram_chat_ids:
         print(f"[{site.name}] Telegram bot/chat id(s) not set in .env — skipping alert.")
         return False
-    payload = {"chat_id": None, "text": text}
-    if html:
-        payload["parse_mode"] = "HTML"
+    chunks = _chunk_telegram_message(text)
+    if not chunks:
+        return False
     all_ok = True
     for chat_id in site.telegram_chat_ids:
-        payload["chat_id"] = chat_id
-        try:
-            resp = requests.post(
-                f"https://api.telegram.org/bot{site.telegram_bot}/sendMessage",
-                json=payload,
-                timeout=15,
-            )
-        except requests.RequestException as e:
-            print(f"[{site.name}] Telegram send to {chat_id} failed: {type(e).__name__}.")
-            all_ok = False
-            continue
-        if not resp.ok:
-            print(f"[{site.name}] Telegram send to {chat_id} failed: {resp.status_code} {resp.text}")
-            all_ok = False
+        for index, chunk in enumerate(chunks, start=1):
+            part = f"Part {index}/{len(chunks)}\n{chunk}" if len(chunks) > 1 else chunk
+            payload = {"chat_id": chat_id, "text": part}
+            if html:
+                payload["parse_mode"] = "HTML"
+            try:
+                resp = requests.post(
+                    f"https://api.telegram.org/bot{site.telegram_bot}/sendMessage",
+                    json=payload,
+                    timeout=15,
+                )
+            except requests.RequestException as e:
+                print(f"[{site.name}] Telegram send to {chat_id} failed: {type(e).__name__}.")
+                all_ok = False
+                break
+            if not resp.ok:
+                print(f"[{site.name}] Telegram send to {chat_id} failed: {resp.status_code} {resp.text}")
+                all_ok = False
+                break
     return all_ok
 
 
@@ -443,40 +473,39 @@ def run_check_for_site(site: Site) -> None:
         return
 
     available_dates.sort()
-    dates_str = ", ".join(d.strftime("%d %B %Y") for d in available_dates)
-    print(f"[{stamp}] [{site.name}] Available appointment date(s): {dates_str}")
-    _record_check(site, stamp, dates_str)
+    next_date = available_dates[0]
+    next_date_str = next_date.strftime("%d %B %Y")
+    print(f"[{stamp}] [{site.name}] Next available appointment date: {next_date_str}")
+    _record_check(site, stamp, f"next available date: {next_date_str}")
 
     qualifying = [d for d in available_dates if d <= CUTOFF_DATE]
     already_alerted = ALERTED_DATES.setdefault(site.name, set())
 
-    new_dates = [d for d in qualifying if d not in already_alerted]
-    if not new_dates:
-        if qualifying:
-            print(f"[{stamp}] [{site.name}] {len(qualifying)} qualifying date(s), "
-                  f"all already alerted — no repeat sent.")
-        else:
-            earliest = available_dates[0]
-            print(f"[{stamp}] [{site.name}] No dates on or before cutoff "
-                  f"(earliest overall: {earliest.strftime('%d %B %Y')}) — no alert sent.")
+    if not qualifying:
+        print(f"[{stamp}] [{site.name}] No dates on or before cutoff "
+              f"(next available: {next_date_str}) — no alert sent.")
         return
 
-    date_lines = "\n".join(f"📅 <b>{_escape_html(d.strftime('%d %B %Y'))}</b>" for d in new_dates)
+    next_qualifying_date = qualifying[0]
+    if next_qualifying_date in already_alerted:
+        print(f"[{stamp}] [{site.name}] Next qualifying date "
+              f"{next_qualifying_date.strftime('%d %B %Y')} was already alerted — no repeat sent.")
+        return
+
+    next_qualifying_date_str = next_qualifying_date.strftime("%d %B %Y")
     telegram_msg = (
-        f"🎉 <b>APPOINTMENT{'S' if len(new_dates) > 1 else ''} AVAILABLE!</b> 🎉\n\n"
+        "🎉 <b>APPOINTMENT AVAILABLE!</b> 🎉\n\n"
         f"📍 <b>{_escape_html(site.name)}</b>\n"
-        f"{date_lines}\n"
+        f"📅 <b>{_escape_html(next_qualifying_date_str)}</b>\n"
         f"⏰ On or before cutoff ({_escape_html(CUTOFF_DATE.strftime('%d %B %Y'))})\n\n"
         f"👉 <a href=\"{site.url}\">Book now</a> — slots fill fast!"
     )
-    email_dates = ", ".join(d.strftime("%d %B %Y") for d in new_dates)
-    email_subject = f"{site.name} Surrender Certificate appointment(s) available — {email_dates}"
+    email_subject = f"{site.name} Surrender Certificate appointment available — {next_qualifying_date_str}"
     email_msg = (
-        f"{site.name} Surrender Certificate appointment(s) available: "
-        f"{email_dates} (on/before {CUTOFF_DATE.strftime('%d %B %Y')})\n"
+        f"{site.name} Surrender Certificate appointment available: "
+        f"{next_qualifying_date_str} (on/before {CUTOFF_DATE.strftime('%d %B %Y')})\n"
         f"Book now: {site.url}"
     )
-    mark_as_alerted = new_dates
 
     telegram_ok = send_telegram_message(site, telegram_msg, html=True)
     print(f"[{stamp}] [{site.name}] Telegram alert {'sent' if telegram_ok else 'FAILED'}.")
@@ -488,7 +517,7 @@ def run_check_for_site(site: Site) -> None:
     # if either failed, we want to retry next cycle rather than silently
     # drop the notification.
     if telegram_ok and email_ok:
-        already_alerted.update(mark_as_alerted)
+        already_alerted.add(next_qualifying_date)
 
 
 def _mportal_login(page) -> None:
@@ -699,7 +728,7 @@ def in_mportal_blackout() -> bool:
     return hour >= MPORTAL_BLACKOUT_START_HOUR or hour < MPORTAL_BLACKOUT_END_HOUR
 
 
-HEARTBEAT_SECONDS = int(os.environ.get("HEARTBEAT_SECONDS", str(60 * 60)))  # 1 hour
+HEARTBEAT_SECONDS = int(os.environ.get("HEARTBEAT_SECONDS", str(30 * 60)))  # 30 min
 
 
 def _escape_html(text: str) -> str:
@@ -801,7 +830,7 @@ def main() -> None:
     CEST blackout window (site is especially likely to be down/flaky
     then) — sleeps until the window ends instead of polling through it.
 
-    Sends a Telegram heartbeat every HEARTBEAT_SECONDS (default 1 hour)
+    Sends a Telegram heartbeat every HEARTBEAT_SECONDS (default 30 min)
     so you know the watcher is still running, independent of whether an
     appointment was found.
 
