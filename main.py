@@ -49,7 +49,7 @@ from playwright.sync_api import sync_playwright
 
 load_dotenv()
 
-CUTOFF_DATE = date(2027, 2, 28)
+CUTOFF_DATE = date(2027, 1, 13)
 
 # Don't hit the sites during this local window — likely the platform's own
 # maintenance window, so it's especially flaky/likely to be down then.
@@ -159,18 +159,23 @@ MPORTAL_TELEGRAM_SITE = Site(
 
 def send_email(subject: str, body: str) -> bool:
     """Returns True only if the email was actually sent."""
-    if not GMAIL_USERNAME or not GMAIL_APP_PASSWORD or not RECEIVER_EMAIL:
-        print("GMAIL_USERNAME / GMAIL_APP_PASSWORD / RECEIVER_EMAIL not set in .env — skipping email.")
+    recipients = list(dict.fromkeys(
+        address.strip()
+        for address in (RECEIVER_EMAIL or "").split(",")
+        if address.strip()
+    ))
+    if not GMAIL_USERNAME or not GMAIL_APP_PASSWORD or not recipients:
+        print("GMAIL_USERNAME / GMAIL_APP_PASSWORD / email recipient(s) not set in .env — skipping email.")
         return False
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = GMAIL_USERNAME
-    msg["To"] = RECEIVER_EMAIL
+    msg["To"] = ", ".join(recipients)
     msg.set_content(body)
     try:
         with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as smtp:
             smtp.login(GMAIL_USERNAME, GMAIL_APP_PASSWORD)
-            smtp.send_message(msg)
+            smtp.send_message(msg, to_addrs=recipients)
         return True
     except Exception as e:
         print(f"Email send failed: {e}")
