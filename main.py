@@ -11,7 +11,7 @@ package interference, much more reliable on headless Linux servers.
 First-time setup after `uv sync` needs the browser binary once:
     uv run playwright install chromium --with-deps
 
-Runs forever by default, checking every 5 minutes (POLL_SECONDS env var
+Runs forever by default, checking every 15 minutes (POLL_SECONDS env var
 to change). Meant to run as a long-lived process on a server:
 
     uv run main.py
@@ -860,7 +860,7 @@ def maybe_run_mportal_check(last_mportal_check: float) -> float:
 
 
 def main() -> None:
-    """Runs forever, checking every POLL_SECONDS (default 300s / 5min).
+    """Runs forever, checking every POLL_SECONDS (default 900s / 15min).
     Set RUN_ONCE=1 to run a single check and exit (useful for testing
     or if you want to drive the interval with an external scheduler
     instead).
@@ -876,7 +876,7 @@ def main() -> None:
     The separate mPortal application-status checker is disabled unless
     MPORTAL_ENABLED is explicitly changed.
     """
-    poll_seconds = int(os.environ.get("POLL_SECONDS", "300"))
+    poll_seconds = int(os.environ.get("POLL_SECONDS", "900"))
 
     if os.environ.get("RUN_ONCE"):
         wait = seconds_until_blackout_ends()
