@@ -26,8 +26,8 @@ Show the browser window instead of headless (debugging):
 
 If a site fails to load / times out / behaves unexpectedly, that site is
 NOT retried within the same cycle by default (RETRY_ATTEMPTS=1) — it's
-logged and skipped, and the next POLL_SECONDS tick (default 5 min) picks
-it back up naturally. Set RETRY_ATTEMPTS higher to retry in-cycle first,
+logged and then skipped for FAILURE_COOLDOWN_SECONDS (hardcoded 10 min)
+before the next try; other sites keep being checked meanwhile. Set RETRY_ATTEMPTS higher to retry in-cycle first,
 waiting RETRY_DELAY_SECONDS (default 60s) between tries.
 
 Sends a Telegram heartbeat every HEARTBEAT_SECONDS (default 1800s / 30min)
@@ -45,7 +45,7 @@ from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 import requests
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_playwright
 
 load_dotenv()
 
@@ -242,7 +242,25 @@ def send_telegram_message(site: Site, text: str, html: bool = False) -> bool:
     return all_ok
 
 
-PAGE_TIMEOUT_MS = int(os.environ.get("PAGE_TIMEOUT_MS", "45000"))
+# How long every navigation / element wait may take. Hardcoded high on
+# purpose: the appointment site routinely takes 30-45s just to send the
+# first byte, so anything near 45s fails on a normal (slow) day.
+PAGE_TIMEOUT_MS = 180_000  # 3 min
+
+# Max time to wait for the page to go network-quiet after a step. This is
+# only a "settle" hint — we explicitly wait for the next element anyway —
+# so it's shorter and never fails the check on its own.
+SETTLE_TIMEOUT_MS = 60_000
+
+
+def wait_for_settle(page) -> None:
+    """Best-effort wait for network idle. Slow sites with long-polling or
+    tracker requests may never go fully idle; that's fine, the following
+    element waits (PAGE_TIMEOUT_MS) are what actually gate progress."""
+    try:
+        page.wait_for_load_state("networkidle", timeout=SETTLE_TIMEOUT_MS)
+    except PlaywrightTimeoutError:
+        pass
 
 
 def click_checkbox_and_proceed(page):
@@ -275,7 +293,7 @@ def fill_booking_form(page, site: Site):
 
     # --- Page 1: agree checkbox + proceed ---
     click_checkbox_and_proceed(page)
-    page.wait_for_load_state("networkidle", timeout=PAGE_TIMEOUT_MS)
+    wait_for_settle(page)
 
     # --- Page 2: select state, checkbox, proceed ---
     state_select = page.locator("#dropdown")
@@ -288,7 +306,7 @@ def fill_booking_form(page, site: Site):
     # explicitly to be safe.
     state_select.dispatch_event("change")
     click_checkbox_and_proceed(page)
-    page.wait_for_load_state("networkidle", timeout=PAGE_TIMEOUT_MS)
+    wait_for_settle(page)
 
     # --- Page 3: appointment type, service category, service ---
 
@@ -448,18 +466,39 @@ def _record_check(site: Site, stamp: str, result: str) -> None:
 ALERTED_DATES: dict[str, set[date]] = {site.name: set() for site in SITES}
 
 
+# After a failed check, wait this long before trying that site again.
+# Non-blocking: the site is just skipped on poll ticks until the cooldown
+# has passed, so other sites, heartbeats and mPortal keep running.
+FAILURE_COOLDOWN_SECONDS = 10 * 60
+
+# Per-site time.monotonic() at which the last *failed* check started.
+# Measured from the start so check duration doesn't push the retry
+# one extra poll tick later.
+LAST_FAILURE_AT: dict[str, float] = {}
+
+
 def run_check_for_site(site: Site) -> None:
     """Single check-and-alert cycle for one site. Never raises — logs and
     swallows errors so a bad run doesn't kill the surrounding loop or the
-    other sites. Retries a few times internally in case the site is
-    temporarily down/flaky."""
+    other sites. After a failure, the site is skipped until
+    FAILURE_COOLDOWN_SECONDS have passed."""
+    started = time.monotonic()
+    failed_at = LAST_FAILURE_AT.get(site.name)
+    if failed_at is not None and started - failed_at < FAILURE_COOLDOWN_SECONDS:
+        remaining = int(FAILURE_COOLDOWN_SECONDS - (started - failed_at))
+        stamp = datetime.now(CET_ZONE).isoformat(timespec="seconds")
+        print(f"[{stamp}] [{site.name}] In failure cooldown — retrying in ~{remaining}s.")
+        return
+
     try:
         available_dates = check_with_retry(site)
     except Exception as e:
+        LAST_FAILURE_AT[site.name] = started
         stamp = datetime.now(CET_ZONE).isoformat(timespec="seconds")
         # Full console log (Playwright errors are multi-line and verbose —
         # fine for local debugging).
         print(f"[{stamp}] [{site.name}] Check failed after {RETRY_ATTEMPTS} attempts: {e}")
+        print(f"[{stamp}] [{site.name}] Waiting {FAILURE_COOLDOWN_SECONDS // 60} min before next try.")
         # Heartbeat, though, should skip failed checks entirely (per user
         # request) rather than show the raw error — so we don't record
         # this in CHECK_HISTORY at all.
