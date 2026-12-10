@@ -51,6 +51,11 @@ load_dotenv()
 
 CUTOFF_DATE = date(2027, 1, 13)
 
+# Appointment is booked as a "Family" group (radio apt_group=2) for this
+# many members; the site's #family_members dropdown offers 2-4.
+FAMILY_MEMBERS = 3
+APPOINTMENT_DESC = f"Family appointment — {FAMILY_MEMBERS} members"
+
 # Don't hit the sites during this local window — likely the platform's own
 # maintenance window, so it's especially flaky/likely to be down then.
 CET_ZONE = ZoneInfo("Europe/Berlin")  # auto CET/CEST per DST
@@ -310,13 +315,13 @@ def fill_booking_form(page, site: Site):
 
     # --- Page 3: appointment type, service category, service ---
 
-    # 1. Select a family appointment for three family members.
+    # 1. Select a family appointment for FAMILY_MEMBERS people.
     family_radio = page.locator("input[name='apt_group'][value='2']")
     family_radio.wait_for(state="visible", timeout=PAGE_TIMEOUT_MS)
     family_radio.click()
     family_members = page.locator("#family_members")
     family_members.wait_for(state="visible", timeout=PAGE_TIMEOUT_MS)
-    family_members.select_option(value="3")
+    family_members.select_option(value=str(FAMILY_MEMBERS))
     family_members.dispatch_event("change")
 
     # 2. Service Category -> OCI Services (value=1)
@@ -535,6 +540,7 @@ def run_check_for_site(site: Site) -> None:
     telegram_msg = (
         "🎉 <b>APPOINTMENT AVAILABLE!</b> 🎉\n\n"
         f"📍 <b>{_escape_html(site.name)}</b>\n"
+        f"👨‍👩‍👧 {_escape_html(APPOINTMENT_DESC)}\n"
         f"📅 <b>{_escape_html(next_qualifying_date_str)}</b>\n"
         f"⏰ On or before cutoff ({_escape_html(CUTOFF_DATE.strftime('%d %B %Y'))})\n\n"
         f"👉 <a href=\"{site.url}\">Book now</a> — slots fill fast!"
@@ -543,6 +549,7 @@ def run_check_for_site(site: Site) -> None:
     email_msg = (
         f"{site.name} Surrender Certificate appointment available: "
         f"{next_qualifying_date_str} (on/before {CUTOFF_DATE.strftime('%d %B %Y')})\n"
+        f"{APPOINTMENT_DESC}\n"
         f"Book now: {site.url}"
     )
 
@@ -780,7 +787,10 @@ def _format_heartbeat(site: Site, stamp: str) -> str:
     (time only, CHECK_HISTORY stamps already carry the date via ISO).
     Failed checks are intentionally excluded — see run_check_for_site."""
     checks = CHECK_HISTORY.get(site.name, [])
-    lines = [f"🟢 <b>{_escape_html(site.name)}</b> watcher alive — {_escape_html(stamp)}"]
+    lines = [
+        f"🟢 <b>{_escape_html(site.name)}</b> watcher alive — {_escape_html(stamp)}",
+        f"👨‍👩‍👧 Checking: {_escape_html(APPOINTMENT_DESC)}",
+    ]
 
     if not checks:
         lines.append("No successful checks this period.")
