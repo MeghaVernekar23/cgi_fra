@@ -59,7 +59,7 @@ APPOINTMENT_DESC = f"Family appointment — {FAMILY_MEMBERS} members"
 # Don't hit the sites during this local window — likely the platform's own
 # maintenance window, so it's especially flaky/likely to be down then.
 CET_ZONE = ZoneInfo("Europe/Berlin")  # auto CET/CEST per DST
-BLACKOUT_START_HOUR = 0  # midnight (00:00) CEST
+BLACKOUT_START_HOUR = 2  # 2AM CEST (checks run until 02:00)
 BLACKOUT_END_HOUR = 5  # 5AM CEST
 
 GMAIL_USERNAME = os.environ.get("GMAIL_USERNAME")
@@ -761,7 +761,7 @@ def seconds_until_blackout_ends() -> float:
 
 
 # mPortal has its own, wider blackout window — 19:00 CEST to 04:00 CEST
-# (crosses midnight), separate from the appointment sites' 00:00-05:00 window.
+# (crosses midnight), separate from the appointment sites' 02:00-05:00 window.
 MPORTAL_BLACKOUT_START_HOUR = 19  # 7 PM CEST
 MPORTAL_BLACKOUT_END_HOUR = 4  # 4 AM CEST
 
