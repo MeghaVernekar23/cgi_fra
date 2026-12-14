@@ -11,7 +11,7 @@ package interference, much more reliable on headless Linux servers.
 First-time setup after `uv sync` needs the browser binary once:
     uv run playwright install chromium --with-deps
 
-Runs forever by default, checking every 15 minutes (POLL_SECONDS env var
+Runs forever by default, checking every 7 minutes (POLL_SECONDS env var
 to change). Meant to run as a long-lived process on a server:
 
     uv run main.py
@@ -404,9 +404,47 @@ def find_available_dates(page) -> list[date]:
     return found
 
 
-def check_once(site: Site) -> list[date]:
-    """Run the full flow once for one site. Returns every available date
-    found (possibly empty)."""
+def read_open_slots(page, day: date) -> list[str]:
+    """Load the time slots for `day` and return the open ones (e.g.
+    ["0930-0950", ...]). The datepicker can show a date as available even
+    when every slot on it is "(Closed)", so this is the real availability
+    check.
+
+    Calls the page's own callTimeslots() directly instead of clicking the
+    date: it reads #appmnt_date plus the already-filled form, and its AJAX
+    is synchronous (async: false), so #timeslots is populated by the time
+    evaluate() returns. Closed slots render as disabled radio inputs."""
+    return page.evaluate(
+        """(value) => {
+            jQuery('#ui-datepicker-div').hide();
+            jQuery('#timeslots').html('');
+            jQuery('#appmnt_date').val(value);
+            callTimeslots();
+            return Array.from(
+                document.querySelectorAll("#timeslots input[name='appmnt_time']:not([disabled])")
+            ).map(el => {
+                const label = document.querySelector(`label[for='${el.id}']`);
+                return (label ? label.innerText.split('\\n')[0] : el.id).trim();
+            });
+        }""",
+        day.strftime("%d-%m-%Y"),
+    )
+
+
+def find_open_slots(page) -> dict[date, list[str]]:
+    """Every datepicker-available date that has at least one open time
+    slot, mapped to its open slots, in date order."""
+    open_slots: dict[date, list[str]] = {}
+    for day in sorted(find_available_dates(page)):
+        slots = read_open_slots(page, day)
+        if slots:
+            open_slots[day] = slots
+    return open_slots
+
+
+def check_once(site: Site) -> dict[date, list[str]]:
+    """Run the full flow once for one site. Returns every date with open
+    time slots (possibly empty), mapped to those slots."""
     headless = not os.environ.get("SHOW_BROWSER")
 
     with sync_playwright() as p:
@@ -422,7 +460,7 @@ def check_once(site: Site) -> list[date]:
             page = context.new_page()
             page.set_default_timeout(PAGE_TIMEOUT_MS)
             fill_booking_form(page, site)
-            return find_available_dates(page)
+            return find_open_slots(page)
         finally:
             browser.close()
 
@@ -431,7 +469,7 @@ RETRY_ATTEMPTS = int(os.environ.get("RETRY_ATTEMPTS", "1"))
 RETRY_DELAY_SECONDS = int(os.environ.get("RETRY_DELAY_SECONDS", "60"))
 
 
-def check_with_retry(site: Site) -> list[date]:
+def check_with_retry(site: Site) -> dict[date, list[str]]:
     """Run check_once(site), retrying with a delay if the site fails to
     load or behaves unexpectedly (timeouts, missing elements, connection
     errors, etc). Raises only after all attempts are exhausted."""
@@ -496,7 +534,7 @@ def run_check_for_site(site: Site) -> None:
         return
 
     try:
-        available_dates = check_with_retry(site)
+        open_slots = check_with_retry(site)
     except Exception as e:
         LAST_FAILURE_AT[site.name] = started
         stamp = datetime.now(CET_ZONE).isoformat(timespec="seconds")
@@ -511,18 +549,18 @@ def run_check_for_site(site: Site) -> None:
 
     stamp = datetime.now(CET_ZONE).isoformat(timespec="seconds")
 
-    if not available_dates:
-        print(f"[{stamp}] [{site.name}] No available appointment date found in the browsable range.")
-        _record_check(site, stamp, "no available date found")
+    if not open_slots:
+        print(f"[{stamp}] [{site.name}] No date with open time slots found in the browsable range.")
+        _record_check(site, stamp, "no open slot found")
         return
 
-    available_dates.sort()
-    next_date = available_dates[0]
+    next_date = next(iter(open_slots))
     next_date_str = next_date.strftime("%d %B %Y")
-    print(f"[{stamp}] [{site.name}] Next available appointment date: {next_date_str}")
-    _record_check(site, stamp, f"next available date: {next_date_str}")
+    next_slot = open_slots[next_date][0]
+    print(f"[{stamp}] [{site.name}] Next open slot: {next_date_str} {next_slot}")
+    _record_check(site, stamp, f"next open slot: {next_date_str} {next_slot}")
 
-    qualifying = [d for d in available_dates if d <= CUTOFF_DATE]
+    qualifying = [d for d in open_slots if d <= CUTOFF_DATE]
     already_alerted = ALERTED_DATES.setdefault(site.name, set())
 
     if not qualifying:
@@ -537,11 +575,13 @@ def run_check_for_site(site: Site) -> None:
         return
 
     next_qualifying_date_str = next_qualifying_date.strftime("%d %B %Y")
+    slot_str = open_slots[next_qualifying_date][0]
     telegram_msg = (
         "🎉 <b>APPOINTMENT AVAILABLE!</b> 🎉\n\n"
         f"📍 <b>{_escape_html(site.name)}</b>\n"
         f"👨‍👩‍👧 {_escape_html(APPOINTMENT_DESC)}\n"
         f"📅 <b>{_escape_html(next_qualifying_date_str)}</b>\n"
+        f"🕒 Time slot: <b>{_escape_html(slot_str)}</b>\n"
         f"⏰ On or before cutoff ({_escape_html(CUTOFF_DATE.strftime('%d %B %Y'))})\n\n"
         f"👉 <a href=\"{site.url}\">Book now</a> — slots fill fast!"
     )
@@ -549,6 +589,7 @@ def run_check_for_site(site: Site) -> None:
     email_msg = (
         f"{site.name} Surrender Certificate appointment available: "
         f"{next_qualifying_date_str} (on/before {CUTOFF_DATE.strftime('%d %B %Y')})\n"
+        f"Time slot: {slot_str}\n"
         f"{APPOINTMENT_DESC}\n"
         f"Book now: {site.url}"
     )
@@ -870,7 +911,7 @@ def maybe_run_mportal_check(last_mportal_check: float) -> float:
 
 
 def main() -> None:
-    """Runs forever, checking every POLL_SECONDS (default 900s / 15min).
+    """Runs forever, checking every POLL_SECONDS (default 420s / 7min).
     Set RUN_ONCE=1 to run a single check and exit (useful for testing
     or if you want to drive the interval with an external scheduler
     instead).
@@ -886,7 +927,7 @@ def main() -> None:
     The separate mPortal application-status checker is disabled unless
     MPORTAL_ENABLED is explicitly changed.
     """
-    poll_seconds = int(os.environ.get("POLL_SECONDS", "900"))
+    poll_seconds = int(os.environ.get("POLL_SECONDS", "420"))
 
     if os.environ.get("RUN_ONCE"):
         wait = seconds_until_blackout_ends()
