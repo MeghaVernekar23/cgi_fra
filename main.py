@@ -11,7 +11,7 @@ package interference, much more reliable on headless Linux servers.
 First-time setup after `uv sync` needs the browser binary once:
     uv run playwright install chromium --with-deps
 
-Runs forever by default, checking every 7 minutes (POLL_SECONDS env var
+Runs forever by default, checking every 10 minutes (POLL_SECONDS env var
 to change). Meant to run as a long-lived process on a server:
 
     uv run main.py
@@ -514,6 +514,12 @@ ALERTED_DATES: dict[str, set[date]] = {site.name: set() for site in SITES}
 # has passed, so other sites, heartbeats and mPortal keep running.
 FAILURE_COOLDOWN_SECONDS = 10 * 60
 
+# Poll ticks fire on a fixed schedule, so "10 min since the last check"
+# or "30 min since the last heartbeat" can land a few ms short of the
+# exact boundary. Interval comparisons allow this much slack so a timer
+# that's due on this tick doesn't slip a whole extra tick.
+SCHEDULE_SLACK_SECONDS = 60
+
 # Per-site time.monotonic() at which the last *failed* check started.
 # Measured from the start so check duration doesn't push the retry
 # one extra poll tick later.
@@ -527,7 +533,7 @@ def run_check_for_site(site: Site) -> None:
     FAILURE_COOLDOWN_SECONDS have passed."""
     started = time.monotonic()
     failed_at = LAST_FAILURE_AT.get(site.name)
-    if failed_at is not None and started - failed_at < FAILURE_COOLDOWN_SECONDS:
+    if failed_at is not None and started - failed_at < FAILURE_COOLDOWN_SECONDS - SCHEDULE_SLACK_SECONDS:
         remaining = int(FAILURE_COOLDOWN_SECONDS - (started - failed_at))
         stamp = datetime.now(CET_ZONE).isoformat(timespec="seconds")
         print(f"[{stamp}] [{site.name}] In failure cooldown — retrying in ~{remaining}s.")
@@ -854,7 +860,7 @@ def maybe_send_heartbeat(last_heartbeat: float) -> float:
     are retried on the next loop without clearing their check history.
     Returns the (possibly updated) last-sent timestamp (time.monotonic())."""
     now = time.monotonic()
-    if now - last_heartbeat < HEARTBEAT_SECONDS:
+    if now - last_heartbeat < HEARTBEAT_SECONDS - SCHEDULE_SLACK_SECONDS:
         return last_heartbeat
 
     stamp = datetime.now(CET_ZONE).isoformat(timespec="seconds")
@@ -911,7 +917,7 @@ def maybe_run_mportal_check(last_mportal_check: float) -> float:
 
 
 def main() -> None:
-    """Runs forever, checking every POLL_SECONDS (default 420s / 7min).
+    """Runs forever, checking every POLL_SECONDS (default 600s / 10min).
     Set RUN_ONCE=1 to run a single check and exit (useful for testing
     or if you want to drive the interval with an external scheduler
     instead).
@@ -927,7 +933,7 @@ def main() -> None:
     The separate mPortal application-status checker is disabled unless
     MPORTAL_ENABLED is explicitly changed.
     """
-    poll_seconds = int(os.environ.get("POLL_SECONDS", "420"))
+    poll_seconds = int(os.environ.get("POLL_SECONDS", "600"))
 
     if os.environ.get("RUN_ONCE"):
         wait = seconds_until_blackout_ends()
@@ -942,8 +948,12 @@ def main() -> None:
     mportal_status = f", mPortal status every {MPORTAL_POLL_SECONDS}s" if MPORTAL_ENABLED else ""
     print(f"Starting watcher loop: checking every {poll_seconds}s, "
           f"heartbeat every {HEARTBEAT_SECONDS}s{mportal_status}. Ctrl+C to stop.")
-    last_heartbeat = 0.0  # forces an immediate heartbeat on first loop
-    last_mportal_check = 0.0  # forces an immediate mPortal check on first loop
+    last_heartbeat = float("-inf")  # forces an immediate heartbeat on first loop
+    last_mportal_check = float("-inf")  # forces an immediate mPortal check on first loop
+    # Checks start every poll_seconds on a fixed schedule (not poll_seconds
+    # *after* each check finishes), so slow page loads don't stretch the
+    # interval — 10 min polls give exactly 3 checks per 30 min heartbeat.
+    next_tick = time.monotonic()
     while True:
         last_heartbeat = maybe_send_heartbeat(last_heartbeat)
         last_mportal_check = maybe_run_mportal_check(last_mportal_check)
@@ -954,9 +964,14 @@ def main() -> None:
             print(f"[{stamp}] In blackout window ({BLACKOUT_START_HOUR}-{BLACKOUT_END_HOUR} CEST) — "
                   f"sleeping {int(wait)}s until it ends.")
             time.sleep(wait)
+            next_tick = time.monotonic()
             continue
         run_check()
-        time.sleep(poll_seconds)
+        next_tick += poll_seconds
+        # A check that overran the whole interval starts the next one now
+        # instead of firing a backlog of missed ticks.
+        next_tick = max(next_tick, time.monotonic())
+        time.sleep(next_tick - time.monotonic())
 
 
 if __name__ == "__main__":
