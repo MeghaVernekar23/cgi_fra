@@ -462,8 +462,12 @@ def check_once(site: Site) -> dict[date, list[str]]:
             try:
                 fill_booking_form(page, site)
                 return find_open_slots(page)
-            except Exception:
-                save_failure_snapshot(page, site)
+            except Exception as e:
+                # net::ERR_* means the site never answered (refused, timed
+                # out, DNS) — there's no page to snapshot, only Chrome's
+                # own error screen, and saving it races its navigation.
+                if "net::ERR_" not in str(e):
+                    save_failure_snapshot(page, site)
                 raise
         finally:
             browser.close()
