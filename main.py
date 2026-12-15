@@ -26,7 +26,7 @@ Show the browser window instead of headless (debugging):
 
 If a site fails to load / times out / behaves unexpectedly, that site is
 NOT retried within the same cycle by default (RETRY_ATTEMPTS=1) — it's
-logged and then skipped for FAILURE_COOLDOWN_SECONDS (hardcoded 10 min)
+logged and then skipped for FAILURE_COOLDOWN_SECONDS (hardcoded 15 min)
 before the next try; other sites keep being checked meanwhile. Set RETRY_ATTEMPTS higher to retry in-cycle first,
 waiting RETRY_DELAY_SECONDS (default 60s) between tries.
 
@@ -545,9 +545,9 @@ ALERTED_DATES: dict[str, set[date]] = {site.name: set() for site in SITES}
 # After a failed check, wait this long before trying that site again.
 # Non-blocking: the site is just skipped on poll ticks until the cooldown
 # has passed, so other sites, heartbeats and mPortal keep running.
-FAILURE_COOLDOWN_SECONDS = 10 * 60
+FAILURE_COOLDOWN_SECONDS = 15 * 60
 
-# Poll ticks fire on a fixed schedule, so "10 min since the last check"
+# Poll ticks fire on a fixed schedule, so "15 min since the last check"
 # or "30 min since the last heartbeat" can land a few ms short of the
 # exact boundary. Interval comparisons allow this much slack so a timer
 # that's due on this tick doesn't slip a whole extra tick.
