@@ -11,7 +11,7 @@ package interference, much more reliable on headless Linux servers.
 First-time setup after `uv sync` needs the browser binary once:
     uv run playwright install chromium --with-deps
 
-Runs forever by default, checking every 10 minutes (POLL_SECONDS env var
+Runs forever by default, checking every 15 minutes (POLL_SECONDS env var
 to change). Meant to run as a long-lived process on a server:
 
     uv run main.py
@@ -459,10 +459,43 @@ def check_once(site: Site) -> dict[date, list[str]]:
             context = browser.new_context(viewport={"width": 1920, "height": 1080})
             page = context.new_page()
             page.set_default_timeout(PAGE_TIMEOUT_MS)
-            fill_booking_form(page, site)
-            return find_open_slots(page)
+            try:
+                fill_booking_form(page, site)
+                return find_open_slots(page)
+            except Exception:
+                save_failure_snapshot(page, site)
+                raise
         finally:
             browser.close()
+
+
+# On a failed check, the page as it was at that moment (screenshot + HTML)
+# is saved here, so a timeout can be told apart from an error page, a
+# maintenance notice or a block page. Only the newest few are kept.
+FAILURE_SNAPSHOT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "failure_snapshots")
+FAILURE_SNAPSHOTS_KEPT = 20
+
+
+def save_failure_snapshot(page, site: Site) -> None:
+    """Best effort: logs what the browser was showing when the check
+    failed and saves it to FAILURE_SNAPSHOT_DIR. Never raises, so it
+    can't hide the original error."""
+    try:
+        name = f"{site.name.replace(' ', '_')}_{datetime.now(CET_ZONE).strftime('%Y%m%d_%H%M%S')}"
+        os.makedirs(FAILURE_SNAPSHOT_DIR, exist_ok=True)
+        base = os.path.join(FAILURE_SNAPSHOT_DIR, name)
+        with open(base + ".html", "w", encoding="utf-8") as f:
+            f.write(page.content())
+        page.screenshot(path=base + ".png", full_page=True, timeout=30_000)
+        body = " ".join(page.inner_text("body", timeout=10_000).split())[:300]
+        print(f"[{site.name}] Page at failure: url={page.url} title={page.title()!r} "
+              f"text={body!r} (saved {base}.png/.html)")
+
+        old = sorted(os.listdir(FAILURE_SNAPSHOT_DIR))
+        for stale in old[:-FAILURE_SNAPSHOTS_KEPT * 2]:  # .html + .png per failure
+            os.remove(os.path.join(FAILURE_SNAPSHOT_DIR, stale))
+    except Exception as e:
+        print(f"[{site.name}] Could not save failure snapshot: {e}")
 
 
 RETRY_ATTEMPTS = int(os.environ.get("RETRY_ATTEMPTS", "1"))
@@ -917,7 +950,7 @@ def maybe_run_mportal_check(last_mportal_check: float) -> float:
 
 
 def main() -> None:
-    """Runs forever, checking every POLL_SECONDS (default 600s / 10min).
+    """Runs forever, checking every POLL_SECONDS (default 900s / 15min).
     Set RUN_ONCE=1 to run a single check and exit (useful for testing
     or if you want to drive the interval with an external scheduler
     instead).
@@ -933,7 +966,7 @@ def main() -> None:
     The separate mPortal application-status checker is disabled unless
     MPORTAL_ENABLED is explicitly changed.
     """
-    poll_seconds = int(os.environ.get("POLL_SECONDS", "600"))
+    poll_seconds = int(os.environ.get("POLL_SECONDS", "900"))
 
     if os.environ.get("RUN_ONCE"):
         wait = seconds_until_blackout_ends()
@@ -952,7 +985,7 @@ def main() -> None:
     last_mportal_check = float("-inf")  # forces an immediate mPortal check on first loop
     # Checks start every poll_seconds on a fixed schedule (not poll_seconds
     # *after* each check finishes), so slow page loads don't stretch the
-    # interval — 10 min polls give exactly 3 checks per 30 min heartbeat.
+    # interval — 15 min polls give exactly 2 checks per 30 min heartbeat.
     next_tick = time.monotonic()
     while True:
         last_heartbeat = maybe_send_heartbeat(last_heartbeat)
