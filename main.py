@@ -432,14 +432,15 @@ def read_open_slots(page, day: date) -> list[str]:
 
 
 def find_open_slots(page) -> dict[date, list[str]]:
-    """Every datepicker-available date that has at least one open time
-    slot, mapped to its open slots, in date order."""
-    open_slots: dict[date, list[str]] = {}
+    """The earliest datepicker-available date that has at least one open
+    time slot, mapped to its open slots (empty if none has any). Stops at
+    the first such date — only the earliest date/slot is reported, and
+    loading every later date's slots made each check slow and noisy."""
     for day in sorted(find_available_dates(page)):
         slots = read_open_slots(page, day)
         if slots:
-            open_slots[day] = slots
-    return open_slots
+            return {day: slots}
+    return {}
 
 
 def check_once(site: Site) -> dict[date, list[str]]:
@@ -1007,8 +1008,9 @@ def main() -> None:
         next_tick += poll_seconds
         # A check that overran the whole interval starts the next one now
         # instead of firing a backlog of missed ticks.
-        next_tick = max(next_tick, time.monotonic())
-        time.sleep(next_tick - time.monotonic())
+        now = time.monotonic()
+        next_tick = max(next_tick, now)
+        time.sleep(next_tick - now)
 
 
 if __name__ == "__main__":
